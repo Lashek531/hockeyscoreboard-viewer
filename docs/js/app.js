@@ -932,6 +932,37 @@ function renderRatingsTable(rows, container, options) {
     target.appendChild(wrapper);
 }
 
+async function fetchRatingPlayerStatus(seasonId) {
+    const url = buildUrl("base_roster/player_status.json");
+    const response = await fetch(url, { cache: "no-store" });
+    if (response.status === 404) return null;
+    if (!response.ok) {
+        throw new Error("HTTP " + response.status + " при загрузке статусов игроков");
+    }
+
+    const { seasons } = await response.json();
+    if (!seasons || typeof seasons !== "object" || Array.isArray(seasons)) {
+        throw new Error("Некорректный справочник статусов игроков.");
+    }
+    const knownSeasons = Object.keys(seasons).filter(id => id <= seasonId).sort();
+    const statusSeason = knownSeasons[knownSeasons.length - 1];
+    if (statusSeason === undefined) return new Map();
+    const players = seasons[statusSeason];
+    if (!Array.isArray(players)) {
+        throw new Error("Некорректный список статусов сезона.");
+    }
+
+    const statusById = new Map();
+    for (const player of players) {
+        if (!player || !Number.isSafeInteger(player.user_id) || player.user_id <= 0 ||
+            typeof player.is_guest !== "boolean" || statusById.has(player.user_id)) {
+            throw new Error("Некорректный статус игрока.");
+        }
+        statusById.set(player.user_id, player.is_guest);
+    }
+    return statusById;
+}
+
 
 async function showRatings(seasonOverride) {
     try {
@@ -969,7 +1000,10 @@ async function showRatings(seasonOverride) {
         }
 
         // 2) Текущий рейтинг или финальный снимок рейтинга архивного сезона
-        const ratingsData = await fetchJson(ratingsPath);
+        const [ratingsData, statusById] = await Promise.all([
+            fetchJson(ratingsPath),
+            fetchRatingPlayerStatus(season.id)
+        ]);
         const ratingPlayers = Array.isArray(ratingsData.players) ? ratingsData.players : [];
 
         // Собираем карту рейтингов по full_name
@@ -982,11 +1016,14 @@ async function showRatings(seasonOverride) {
             const delta = Number(rp.season_delta || 0);
             const total = base + delta;
 
-            // user_id нужен для разделения на домашних/гостевых
             const user_id =
                 (rp && rp.user_id !== undefined && rp.user_id !== null) ? Number(rp.user_id) : null;
+            // До публикации справочника доступна прежняя база со знаковыми ID.
+            const isGuest = statusById === null
+                ? (user_id ?? 0) < 0
+                : statusById.get(user_id) ?? null;
 
-            ratingByName.set(name, { name, base, delta, total, user_id });
+            ratingByName.set(name, { name, base, delta, total, isGuest });
         });
 
         // 3) В текущем сезоне показываем весь стартовый рейтинг.
@@ -1009,27 +1046,28 @@ async function showRatings(seasonOverride) {
             a.name.localeCompare(b.name, "ru")
         );
 
-        // 5) Разделение по user_id: >= 0 домашние, < 0 гостевые
-        const homeRows = rows.filter(r => (r.user_id ?? 0) >= 0);
-        const guestRows = rows.filter(r => (r.user_id ?? 0) < 0);
+        const homeRows = rows.filter(r => r.isGuest === false);
+        const guestRows = rows.filter(r => r.isGuest === true);
+        const unknownRows = rows.filter(r => r.isGuest === null);
 
         if (dom.modalContent) {
             prepareModalView();
             dom.modalContent.innerHTML = "";
 
-            // Домашние игроки — первый блок
-            renderRatingsTable(homeRows, dom.modalContent);
+            renderRatingsTable(homeRows, dom.modalContent, { append: rows.length > 0 });
 
-            // Гостевые игроки — второй блок в том же скролле
-            if (guestRows.length > 0) {
+            for (const [title, group] of [
+                ["Гостевые игроки", guestRows],
+                ["Статус игрока уточняется", unknownRows]
+            ]) {
+                if (group.length === 0) continue;
                 const h = document.createElement("div");
-                h.textContent = "Гостевые игроки";
+                h.textContent = title;
                 h.style.margin = "12px 0 6px";
                 h.style.fontWeight = "700";
                 dom.modalContent.appendChild(h);
 
-                // append=true, чтобы не стереть первый блок
-                renderRatingsTable(guestRows, dom.modalContent, { append: true });
+                renderRatingsTable(group, dom.modalContent, { append: true });
             }
         }
 
